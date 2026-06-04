@@ -260,7 +260,9 @@ export class WhatsAppClient {
       throw new Error('Not connected');
     }
 
-    await this.sock.sendMessage(to, { text });
+    const result = await this.sock.sendMessage(to, { text });
+    const messageId = result?.key?.id || '(unknown)';
+    console.log(`📤 Sent WhatsApp message to ${to} id=${messageId} text=${JSON.stringify(text)}`);
   }
 
   async sendMedia(
@@ -278,14 +280,18 @@ export class WhatsAppClient {
     const category = mimetype.split('/')[0];
 
     if (category === 'image') {
-      await this.sock.sendMessage(to, { image: buffer, caption: caption || undefined, mimetype });
+      const result = await this.sock.sendMessage(to, { image: buffer, caption: caption || undefined, mimetype });
+      console.log(`📤 Sent WhatsApp image to ${to} id=${result?.key?.id || '(unknown)'} file=${filePath}`);
     } else if (category === 'video') {
-      await this.sock.sendMessage(to, { video: buffer, caption: caption || undefined, mimetype });
+      const result = await this.sock.sendMessage(to, { video: buffer, caption: caption || undefined, mimetype });
+      console.log(`📤 Sent WhatsApp video to ${to} id=${result?.key?.id || '(unknown)'} file=${filePath}`);
     } else if (category === 'audio') {
-      await this.sock.sendMessage(to, { audio: buffer, mimetype });
+      const result = await this.sock.sendMessage(to, { audio: buffer, mimetype });
+      console.log(`📤 Sent WhatsApp audio to ${to} id=${result?.key?.id || '(unknown)'} file=${filePath}`);
     } else {
       const name = fileName || basename(filePath);
-      await this.sock.sendMessage(to, { document: buffer, mimetype, fileName: name });
+      const result = await this.sock.sendMessage(to, { document: buffer, mimetype, fileName: name });
+      console.log(`📤 Sent WhatsApp document to ${to} id=${result?.key?.id || '(unknown)'} file=${filePath}`);
     }
   }
 

@@ -23,6 +23,28 @@ import { BridgeServer } from './server.js';
 import { homedir } from 'os';
 import { join } from 'path';
 
+function timestamp(): string {
+  const now = new Date();
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return [
+    now.getFullYear(),
+    pad(now.getMonth() + 1),
+    pad(now.getDate()),
+  ].join('-') + ' ' + [
+    pad(now.getHours()),
+    pad(now.getMinutes()),
+    pad(now.getSeconds()),
+  ].join(':');
+}
+
+const originalLog = console.log.bind(console);
+const originalWarn = console.warn.bind(console);
+const originalError = console.error.bind(console);
+
+console.log = (...args: unknown[]) => originalLog(`${timestamp()} | INFO  | whatsapp-bridge |`, ...args);
+console.warn = (...args: unknown[]) => originalWarn(`${timestamp()} | WARN  | whatsapp-bridge |`, ...args);
+console.error = (...args: unknown[]) => originalError(`${timestamp()} | ERROR | whatsapp-bridge |`, ...args);
+
 const PORT = parseInt(process.env.BRIDGE_PORT || '3001', 10);
 const AUTH_DIR = process.env.AUTH_DIR || join(homedir(), '.nanobot', 'whatsapp-auth');
 const TOKEN = process.env.BRIDGE_TOKEN?.trim();

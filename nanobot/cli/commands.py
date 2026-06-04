@@ -23,20 +23,41 @@ if sys.platform == "win32":
 import typer  # noqa: E402
 from loguru import logger  # noqa: E402
 
-# Remove default handler and re-add with unified nanobot format
-logger.remove()
-_log_handler_id = logger.add(
-    sys.stderr,
-    format=(
-        "<green>{time:YYYY-MM-DD HH:mm:ss}</green> | "
-        "<level>{level: <5}</level> | "
-        "<cyan>{extra[channel]}</cyan> | "
-        "<level>{message}</level>"
-    ),
-    level="INFO",
-    colorize=None,
-    filter=lambda record: record["extra"].setdefault("channel", "-") or True,
+_LOG_FORMAT = (
+    "<green>{time:YYYY-MM-DD HH:mm:ss}</green> | "
+    "<level>{level: <5}</level> | "
+    "<cyan>{extra[channel]}</cyan> | "
+    "<level>{message}</level>"
 )
+
+
+def _log_filter(record: dict[str, Any]) -> bool:
+    record["extra"].setdefault("channel", "-")
+    return True
+
+
+def _configure_logging(*, debug: bool = False) -> tuple[int, int]:
+    """Route INFO logs to stdout and warnings/errors to stderr."""
+    logger.remove()
+    stdout_level = "DEBUG" if debug else "INFO"
+    stdout_id = logger.add(
+        sys.stdout,
+        format=_LOG_FORMAT,
+        level=stdout_level,
+        colorize=None,
+        filter=_log_filter,
+    )
+    stderr_id = logger.add(
+        sys.stderr,
+        format=_LOG_FORMAT,
+        level="WARNING",
+        colorize=None,
+        filter=_log_filter,
+    )
+    return stdout_id, stderr_id
+
+
+_stdout_log_handler_id, _stderr_log_handler_id = _configure_logging()
 
 from prompt_toolkit import PromptSession, print_formatted_text  # noqa: E402
 from prompt_toolkit.application import run_in_terminal  # noqa: E402
@@ -721,19 +742,7 @@ def gateway(
 ):
     """Start the nanobot gateway."""
     if verbose:
-        logger.remove(_log_handler_id)
-        logger.add(
-            sys.stderr,
-            format=(
-                "<green>{time:YYYY-MM-DD HH:mm:ss}</green> | "
-                "<level>{level: <5}</level> | "
-                "<cyan>{extra[channel]}</cyan> | "
-                "<level>{message}</level>"
-            ),
-            level="DEBUG",
-            colorize=None,
-            filter=lambda record: record["extra"].setdefault("channel", "-") or True,
-        )
+        _configure_logging(debug=True)
     cfg = _load_runtime_config(config, workspace)
     _run_gateway(cfg, port=port)
 
@@ -832,19 +841,7 @@ def desktop_gateway(
         console.print("[red]Error: --webui-port or --webui-socket is required[/red]")
         raise typer.Exit(1)
     if verbose:
-        logger.remove(_log_handler_id)
-        logger.add(
-            sys.stderr,
-            format=(
-                "<green>{time:YYYY-MM-DD HH:mm:ss}</green> | "
-                "<level>{level: <5}</level> | "
-                "<cyan>{extra[channel]}</cyan> | "
-                "<level>{message}</level>"
-            ),
-            level="DEBUG",
-            colorize=None,
-            filter=lambda record: record["extra"].setdefault("channel", "-") or True,
-        )
+        _configure_logging(debug=True)
     cfg = _load_or_create_desktop_config(config, workspace)
     _configure_desktop_gateway(
         cfg,
@@ -1408,6 +1405,18 @@ def agent(
     if message:
         # Single message mode — direct call, no bus needed
         async def run_once():
+            from nanobot.agent.tools.message import MessageTool
+
+            message_tool = getattr(agent_loop, "tools", {}).get("message")
+            if isinstance(message_tool, MessageTool):
+                async def _reject_channel_delivery(_msg):
+                    raise RuntimeError(
+                        "one-shot CLI mode does not start channel delivery; "
+                        "use `nanobot gateway`/WebUI or a channel-specific sender"
+                    )
+
+                message_tool.set_send_callback(_reject_channel_delivery)
+
             renderer = StreamRenderer(
                 render_markdown=markdown,
                 bot_name=config.agents.defaults.bot_name,
