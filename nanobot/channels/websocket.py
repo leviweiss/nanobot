@@ -859,6 +859,21 @@ class WebSocketChannel(BaseChannel):
             else:
                 self.logger.warning("no active subscribers for chat_id={}", msg.chat_id)
             return
+        if msg.metadata.get("_websocket_event_stream"):
+            payload: dict[str, Any] = {
+                "event": str(msg.metadata.get("_websocket_event_type") or "event"),
+                "chat_id": msg.chat_id,
+                "text": self._media.rewrite_local_markdown_images(msg.content),
+            }
+            event_payload = msg.metadata.get("_websocket_event_payload")
+            if isinstance(event_payload, dict):
+                payload.update(event_payload)
+            if msg.media:
+                payload["media"] = msg.media
+            raw = json.dumps(payload, ensure_ascii=False)
+            for connection in conns:
+                await self._safe_send_to(connection, raw, label=" event_stream ")
+            return
         if msg.metadata.get("_goal_state_sync"):
             blob = msg.metadata.get("goal_state")
             await self.send_goal_state(msg.chat_id, blob if isinstance(blob, dict) else {"active": False})

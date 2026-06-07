@@ -29,7 +29,14 @@ class WhatsAppConfig(Base):
     bridge_url: str = "ws://localhost:3001"
     bridge_token: str = ""
     allow_from: list[str] = Field(default_factory=list)
+    allowed_chat_ids: list[str] = Field(default_factory=list)
     group_policy: Literal["open", "mention"] = "open"  # "open" responds to all, "mention" only when @mentioned
+    task_action_allow_from: list[str] = Field(default_factory=list)
+    ack_on_start: bool = False
+    ack_message: str = "Got it — working on it."
+    ack_queued_message: str = "Queued behind the current task."
+    agent_tag_required: bool = False
+    agent_tags: list[str] = Field(default_factory=lambda: ["#agent"])
 
 
 def _bridge_token_path() -> Path:
@@ -89,6 +96,35 @@ class WhatsAppChannel(BaseChannel):
             self._bridge_token = _load_or_create_bridge_token(_bridge_token_path())
         return self._bridge_token
 
+    @staticmethod
+    def _jid_identity(raw: str) -> str:
+        """Return stable WhatsApp identity without domain or device suffix."""
+        value = raw.split("@", 1)[0] if "@" in raw else raw
+        return value.split(":", 1)[0] if ":" in value else value
+
+    def _chat_is_allowed(self, *raw_chat_ids: str) -> bool:
+        """Return whether a WhatsApp chat is allowed into the gateway."""
+        allowed = set(getattr(self.config, "allowed_chat_ids", []) or [])
+        if not allowed:
+            return True
+
+        candidates: set[str] = set()
+        for raw in raw_chat_ids:
+            value = (raw or "").strip()
+            if not value:
+                continue
+            candidates.add(value)
+            candidates.add(self._jid_identity(value))
+
+        return bool(candidates & allowed)
+
+    @staticmethod
+    def _content_preview(content: str, *, limit: int = 160) -> str:
+        text = " ".join(str(content or "").split())
+        if len(text) <= limit:
+            return text
+        return text[: limit - 1] + "…"
+
     async def login(self, force: bool = False) -> bool:
         """
         Set up and run the WhatsApp bridge for QR code login.
@@ -106,6 +142,9 @@ class WhatsAppChannel(BaseChannel):
         env = {**os.environ}
         env["BRIDGE_TOKEN"] = self._effective_bridge_token()
         env["AUTH_DIR"] = str(_bridge_token_path().parent)
+        allowed_chat_ids = getattr(self.config, "allowed_chat_ids", []) or []
+        if allowed_chat_ids:
+            env["BRIDGE_ALLOWED_FROM"] = ",".join(allowed_chat_ids)
 
         self.logger.info("Starting WhatsApp bridge for QR login...")
         try:
@@ -195,6 +234,26 @@ class WhatsAppChannel(BaseChannel):
                 self.logger.exception("Error sending media {}", media_path)
                 raise
 
+    async def _send_start_ack(self, chat_id: str, message_id: str) -> None:
+        """Send a lightweight acknowledgement before the agent starts processing."""
+        text = (getattr(self.config, "ack_message", "") or "").strip()
+        if not text:
+            return
+        try:
+            await self.send(
+                OutboundMessage(
+                    channel=self.name,
+                    chat_id=chat_id,
+                    content=text,
+                    metadata={
+                        "message_id": message_id,
+                        "_start_ack": True,
+                    },
+                )
+            )
+        except Exception:
+            self.logger.exception("Error sending WhatsApp start ack")
+
     async def _handle_bridge_message(self, raw: str) -> None:
         """Handle a message from the bridge."""
         try:
@@ -217,17 +276,49 @@ class WhatsAppChannel(BaseChannel):
             # Extract just the phone number or lid as chat_id
             is_group = data.get("isGroup", False)
             was_mentioned = data.get("wasMentioned", False)
+            raw_participant = data.get("participant", "") or ""
+            raw_participant_pn = data.get("participantPn", "") or ""
+
+            if not self._chat_is_allowed(sender, pn):
+                self.logger.debug(
+                    "Dropping WhatsApp message id={} chat={} because chat is not in allowed_chat_ids",
+                    message_id or "(empty)",
+                    sender or pn or "(empty)",
+                )
+                return
+
+            self.logger.info(
+                "Bridge inbound message id={} pn={} sender={} participant={} participant_pn={} "
+                "is_group={} mentioned={} from_me={} content={} media_count={}",
+                message_id or "(empty)",
+                pn or "(empty)",
+                sender or "(empty)",
+                raw_participant or "(empty)",
+                raw_participant_pn or "(empty)",
+                is_group,
+                was_mentioned,
+                bool(data.get("fromMe", False)),
+                self._content_preview(content) or "(empty)",
+                len(data.get("media") or []),
+            )
 
             if is_group and getattr(self.config, "group_policy", "open") == "mention":
                 if not was_mentioned:
+                    self.logger.info(
+                        "Dropping WhatsApp message id={} chat={} because group_policy=mention and bot was not mentioned",
+                        message_id or "(empty)",
+                        sender or "(empty)",
+                    )
                     return
 
             # Classify by JID suffix: @s.whatsapp.net = phone, @lid.whatsapp.net = LID
             # The bridge's pn/sender fields don't consistently map to phone/LID across versions.
             raw_a = pn or ""
             raw_b = sender or ""
-            id_a = raw_a.split("@")[0] if "@" in raw_a else raw_a
-            id_b = raw_b.split("@")[0] if "@" in raw_b else raw_b
+            id_a = self._jid_identity(raw_a)
+            id_b = self._jid_identity(raw_b)
+            participant_id = self._jid_identity(raw_participant)
+            participant_phone_id = self._jid_identity(raw_participant_pn)
 
             phone_id = ""
             lid_id = ""
@@ -239,21 +330,56 @@ class WhatsAppChannel(BaseChannel):
                 elif extracted and not phone_id:
                     phone_id = extracted  # best guess for bare values
 
-            sender_id = phone_id or self._lid_to_phone.get(lid_id, "") or lid_id or id_a or id_b
+            if is_group:
+                sender_id = id_b
+            else:
+                sender_id = phone_id or self._lid_to_phone.get(lid_id, "") or lid_id or id_a or id_b
             if not self.is_allowed(sender_id):
+                self.logger.info(
+                    "Dropping WhatsApp message id={} sender_id={} because sender is not in allow_from",
+                    message_id or "(empty)",
+                    sender_id or "(empty)",
+                )
                 return
 
             if message_id:
                 if message_id in self._processed_message_ids:
+                    self.logger.info(
+                        "Dropping duplicate WhatsApp message id={} sender_id={} chat={}",
+                        message_id,
+                        sender_id or "(empty)",
+                        sender or "(empty)",
+                    )
                     return
                 self._processed_message_ids[message_id] = None
                 while len(self._processed_message_ids) > 1000:
                     self._processed_message_ids.popitem(last=False)
+            else:
+                self.logger.warning(
+                    "WhatsApp message from sender_id={} chat={} has no message id; duplicate protection skipped",
+                    sender_id or "(empty)",
+                    sender or "(empty)",
+                )
 
             if phone_id and lid_id:
                 self._lid_to_phone[lid_id] = phone_id
 
-            self.logger.info("Sender phone={} lid={} → sender_id={}", phone_id or "(empty)", lid_id or "(empty)", sender_id)
+            allowed_task_participants = set(getattr(self.config, "task_action_allow_from", []) or [])
+            participant_authorized_for_tasks = (
+                is_group
+                and bool(allowed_task_participants)
+                and bool({participant_id, participant_phone_id} & allowed_task_participants)
+            )
+
+            self.logger.info(
+                "Sender phone={} lid={} participant={} participant_pn={} task_auth={} → sender_id={}",
+                phone_id or "(empty)",
+                lid_id or "(empty)",
+                participant_id or "(empty)",
+                participant_phone_id or "(empty)",
+                participant_authorized_for_tasks,
+                sender_id,
+            )
 
             # Extract media paths (images/documents/videos downloaded by the bridge)
             media_paths = data.get("media") or []
@@ -280,6 +406,15 @@ class WhatsAppChannel(BaseChannel):
                     media_tag = f"[{media_type}: {p}]"
                     content = f"{content}\n{media_tag}" if content else media_tag
 
+            self.logger.info(
+                "Accepted WhatsApp message id={} session_chat={} sender_id={} participant={} content={}",
+                message_id or "(empty)",
+                sender or "(empty)",
+                sender_id or "(empty)",
+                participant_id or "(empty)",
+                self._content_preview(content) or "(empty)",
+            )
+
             await self._handle_message(
                 sender_id=sender_id,
                 chat_id=sender,  # Use full LID for replies
@@ -289,6 +424,12 @@ class WhatsAppChannel(BaseChannel):
                     "message_id": message_id,
                     "timestamp": data.get("timestamp"),
                     "is_group": data.get("isGroup", False),
+                    "whatsapp_was_mentioned": was_mentioned,
+                    "whatsapp_group_id": sender_id if is_group else "",
+                    "whatsapp_participant_id": participant_id,
+                    "whatsapp_participant_phone_id": participant_phone_id,
+                    "whatsapp_from_me": bool(data.get("fromMe", False)),
+                    "whatsapp_task_authorized": participant_authorized_for_tasks,
                 },
             )
 

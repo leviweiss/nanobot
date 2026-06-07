@@ -26,6 +26,9 @@ export interface InboundMessage {
   id: string;
   sender: string;
   pn: string;
+  participant: string;
+  participantPn: string;
+  fromMe: boolean;
   content: string;
   timestamp: number;
   isGroup: boolean;
@@ -35,6 +38,8 @@ export interface InboundMessage {
 
 export interface WhatsAppClientOptions {
   authDir: string;
+  allowFromMeIn?: string[];
+  allowedInboundChats?: string[];
   onMessage: (msg: InboundMessage) => void;
   onQR: (qr: string) => void;
   onStatus: (status: string) => void;
@@ -44,13 +49,31 @@ export class WhatsAppClient {
   private sock: any = null;
   private options: WhatsAppClientOptions;
   private reconnecting = false;
+  private allowFromMeIn: Set<string>;
+  private allowedInboundChats: Set<string>;
+  private outboundMessageIds: Set<string> = new Set();
+  private outboundMessageOrder: string[] = [];
 
   constructor(options: WhatsAppClientOptions) {
     this.options = options;
+    this.allowFromMeIn = new Set(options.allowFromMeIn || []);
+    this.allowedInboundChats = new Set(options.allowedInboundChats || []);
   }
 
   private normalizeJid(jid: string | undefined | null): string {
     return (jid || '').split(':')[0];
+  }
+
+  private preview(text: string | null | undefined, limit = 160): string {
+    const normalized = (text || '').replace(/\s+/g, ' ').trim();
+    if (normalized.length <= limit) return normalized;
+    return `${normalized.slice(0, Math.max(0, limit - 1))}…`;
+  }
+
+  private chatIsAllowed(jid: string): boolean {
+    if (this.allowedInboundChats.size === 0) return true;
+    const normalized = this.normalizeJid(jid);
+    return this.allowedInboundChats.has(jid) || this.allowedInboundChats.has(normalized);
   }
 
   private wasMentioned(msg: any): boolean {
@@ -139,14 +162,45 @@ export class WhatsAppClient {
 
     // Handle incoming messages
     this.sock.ev.on('messages.upsert', async ({ messages, type }: { messages: any[]; type: string }) => {
-      if (type !== 'notify') return;
+      if (type !== 'notify') {
+        console.log(`📥 Ignored WhatsApp messages.upsert type=${type} count=${messages.length}`);
+        return;
+      }
 
       for (const msg of messages) {
-        if (msg.key.fromMe) continue;
-        if (msg.key.remoteJid === 'status@broadcast') continue;
+        const messageId = msg.key.id || '';
+        const remoteJid = msg.key.remoteJid || '';
+        const isGroup = remoteJid.endsWith('@g.us') || false;
+        const participant = msg.key.participant || '';
+        const fromMe = Boolean(msg.key.fromMe);
+
+        if (!this.chatIsAllowed(remoteJid)) {
+          continue;
+        }
+
+        console.log(
+          `📥 WhatsApp inbound candidate id=${messageId || '(empty)'} remote=${remoteJid || '(empty)'} ` +
+          `participant=${participant || '(empty)'} fromMe=${fromMe} isGroup=${isGroup}`,
+        );
+
+        if (messageId && this.outboundMessageIds.has(messageId)) {
+          console.log(`📥 Dropping WhatsApp inbound id=${messageId} reason=outbound-echo`);
+          continue;
+        }
+        if (msg.key.fromMe && (!isGroup || !this.allowFromMeIn.has(remoteJid))) {
+          console.log(`📥 Dropping WhatsApp inbound id=${messageId || '(empty)'} reason=from-me-not-allowed remote=${remoteJid || '(empty)'}`);
+          continue;
+        }
+        if (msg.key.remoteJid === 'status@broadcast') {
+          console.log(`📥 Dropping WhatsApp inbound id=${messageId || '(empty)'} reason=status-broadcast`);
+          continue;
+        }
 
         const unwrapped = baileysExtractMessageContent(msg.message);
-        if (!unwrapped) continue;
+        if (!unwrapped) {
+          console.log(`📥 Dropping WhatsApp inbound id=${messageId || '(empty)'} reason=no-content`);
+          continue;
+        }
 
         const content = this.getTextContent(unwrapped);
         let fallbackContent: string | null = null;
@@ -172,15 +226,26 @@ export class WhatsAppClient {
         }
 
         const finalContent = content || (mediaPaths.length === 0 ? fallbackContent : '') || '';
-        if (!finalContent && mediaPaths.length === 0) continue;
+        if (!finalContent && mediaPaths.length === 0) {
+          console.log(`📥 Dropping WhatsApp inbound id=${messageId || '(empty)'} reason=empty-content-no-media`);
+          continue;
+        }
 
-        const isGroup = msg.key.remoteJid?.endsWith('@g.us') || false;
         const wasMentioned = this.wasMentioned(msg);
+
+        console.log(
+          `📥 Forwarding WhatsApp inbound id=${messageId || '(empty)'} remote=${remoteJid || '(empty)'} ` +
+          `participant=${participant || '(empty)'} media=${mediaPaths.length} mentioned=${wasMentioned} ` +
+          `content=${JSON.stringify(this.preview(finalContent))}`,
+        );
 
         this.options.onMessage({
           id: msg.key.id || '',
           sender: msg.key.remoteJid || '',
           pn: msg.key.remoteJidAlt || '',
+          participant: msg.key.participant || (msg.key.fromMe && isGroup ? this.sock?.user?.lid || this.sock?.user?.id || '' : ''),
+          participantPn: msg.key.participantAlt || '',
+          fromMe: Boolean(msg.key.fromMe),
           content: finalContent,
           timestamp: msg.messageTimestamp as number,
           isGroup,
@@ -255,6 +320,16 @@ export class WhatsAppClient {
     return null;
   }
 
+  private rememberOutboundMessageId(messageId: string): void {
+    if (!messageId || this.outboundMessageIds.has(messageId)) return;
+    this.outboundMessageIds.add(messageId);
+    this.outboundMessageOrder.push(messageId);
+    while (this.outboundMessageOrder.length > 1000) {
+      const oldId = this.outboundMessageOrder.shift();
+      if (oldId) this.outboundMessageIds.delete(oldId);
+    }
+  }
+
   async sendMessage(to: string, text: string): Promise<void> {
     if (!this.sock) {
       throw new Error('Not connected');
@@ -262,6 +337,7 @@ export class WhatsAppClient {
 
     const result = await this.sock.sendMessage(to, { text });
     const messageId = result?.key?.id || '(unknown)';
+    this.rememberOutboundMessageId(result?.key?.id || '');
     console.log(`📤 Sent WhatsApp message to ${to} id=${messageId} text=${JSON.stringify(text)}`);
   }
 
@@ -281,16 +357,20 @@ export class WhatsAppClient {
 
     if (category === 'image') {
       const result = await this.sock.sendMessage(to, { image: buffer, caption: caption || undefined, mimetype });
+      this.rememberOutboundMessageId(result?.key?.id || '');
       console.log(`📤 Sent WhatsApp image to ${to} id=${result?.key?.id || '(unknown)'} file=${filePath}`);
     } else if (category === 'video') {
       const result = await this.sock.sendMessage(to, { video: buffer, caption: caption || undefined, mimetype });
+      this.rememberOutboundMessageId(result?.key?.id || '');
       console.log(`📤 Sent WhatsApp video to ${to} id=${result?.key?.id || '(unknown)'} file=${filePath}`);
     } else if (category === 'audio') {
       const result = await this.sock.sendMessage(to, { audio: buffer, mimetype });
+      this.rememberOutboundMessageId(result?.key?.id || '');
       console.log(`📤 Sent WhatsApp audio to ${to} id=${result?.key?.id || '(unknown)'} file=${filePath}`);
     } else {
       const name = fileName || basename(filePath);
       const result = await this.sock.sendMessage(to, { document: buffer, mimetype, fileName: name });
+      this.rememberOutboundMessageId(result?.key?.id || '');
       console.log(`📤 Sent WhatsApp document to ${to} id=${result?.key?.id || '(unknown)'} file=${filePath}`);
     }
   }

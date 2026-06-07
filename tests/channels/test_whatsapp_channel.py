@@ -138,6 +138,37 @@ async def test_group_policy_mention_skips_unmentioned_group_message():
 
 
 @pytest.mark.asyncio
+async def test_allowed_chat_ids_drops_non_target_group_before_gateway_handling():
+    ch = WhatsAppChannel(
+        {
+            "enabled": True,
+            "allowFrom": ["*"],
+            "allowedChatIds": ["120363428531431124@g.us"],
+        },
+        MagicMock(),
+    )
+    ch._handle_message = AsyncMock()
+
+    await ch._handle_bridge_message(
+        json.dumps(
+            {
+                "type": "message",
+                "id": "outside-group",
+                "sender": "999999999999@g.us",
+                "pn": "user@s.whatsapp.net",
+                "content": "wrong group",
+                "timestamp": 1,
+                "isGroup": True,
+                "wasMentioned": True,
+            }
+        )
+    )
+
+    ch._handle_message.assert_not_called()
+    assert "outside-group" not in ch._processed_message_ids
+
+
+@pytest.mark.asyncio
 async def test_group_policy_mention_accepts_mentioned_group_message():
     ch = WhatsAppChannel({"enabled": True, "allowFrom": ["*"], "groupPolicy": "mention"}, MagicMock())
     ch._handle_message = AsyncMock()
@@ -160,7 +191,7 @@ async def test_group_policy_mention_accepts_mentioned_group_message():
     ch._handle_message.assert_awaited_once()
     kwargs = ch._handle_message.await_args.kwargs
     assert kwargs["chat_id"] == "12345@g.us"
-    assert kwargs["sender_id"] == "user"
+    assert kwargs["sender_id"] == "12345"
 
 
 @pytest.mark.asyncio

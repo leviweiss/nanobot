@@ -32,6 +32,18 @@ export class BridgeServer {
   private wss: WebSocketServer | null = null;
   private wa: WhatsAppClient | null = null;
   private clients: Set<WebSocket> = new Set();
+  private allowedTo: Set<string> = new Set(
+    (process.env.BRIDGE_ALLOWED_TO || '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean),
+  );
+  private allowedFrom: Set<string> = new Set(
+    (process.env.BRIDGE_ALLOWED_FROM || process.env.BRIDGE_ALLOWED_TO || '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean),
+  );
 
   constructor(private port: number, private authDir: string, private token: string) {}
 
@@ -56,10 +68,18 @@ export class BridgeServer {
     });
     console.log(`🌉 Bridge server listening on ws://127.0.0.1:${this.port}`);
     console.log('🔒 Token authentication enabled');
+    if (this.allowedTo.size > 0) {
+      console.log(`🔒 Outbound restricted to: ${Array.from(this.allowedTo).join(', ')}`);
+    }
+    if (this.allowedFrom.size > 0) {
+      console.log(`🔒 Inbound restricted to: ${Array.from(this.allowedFrom).join(', ')}`);
+    }
 
     // Initialize WhatsApp client
     this.wa = new WhatsAppClient({
       authDir: this.authDir,
+      allowFromMeIn: Array.from(this.allowedTo),
+      allowedInboundChats: Array.from(this.allowedFrom),
       onMessage: (msg) => this.broadcast({ type: 'message', ...msg }),
       onQR: (qr) => this.broadcast({ type: 'qr', qr }),
       onStatus: (status) => this.broadcast({ type: 'status', status }),
@@ -116,6 +136,9 @@ export class BridgeServer {
 
   private async handleCommand(cmd: BridgeCommand): Promise<void> {
     if (!this.wa) return;
+    if (this.allowedTo.size > 0 && !this.allowedTo.has(cmd.to)) {
+      throw new Error(`Recipient ${cmd.to} is not allowed by BRIDGE_ALLOWED_TO`);
+    }
 
     if (cmd.type === 'send') {
       await this.wa.sendMessage(cmd.to, cmd.text);

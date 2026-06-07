@@ -58,3 +58,5 @@ class ToolContext:
     timezone: str = "UTC"
     workspace_sandbox: Any | None = None
     runtime_events: Any | None = None
+    pending_questions: Any | None = None
+    human_identities: dict[str, list[str]] = field(default_factory=dict)

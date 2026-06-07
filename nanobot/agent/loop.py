@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import os
+import re
 import time
 from contextlib import AsyncExitStack, nullcontext, suppress
 from dataclasses import dataclass, field
@@ -20,6 +22,7 @@ from nanobot.agent.autocompact import AutoCompact
 from nanobot.agent.context import ContextBuilder
 from nanobot.agent.hook import AgentHook, CompositeHook
 from nanobot.agent.memory import Consolidator
+from nanobot.agent.pending_questions import PendingQuestionManager
 from nanobot.agent.progress_hook import AgentProgressHook
 from nanobot.agent.runner import _MAX_INJECTIONS_PER_TURN, AgentRunner, AgentRunSpec
 from nanobot.agent.subagent import SubagentManager
@@ -268,6 +271,7 @@ class AgentLoop:
         self.context = ContextBuilder(workspace, timezone=timezone, disabled_skills=disabled_skills)
         self.sessions = session_manager or SessionManager(workspace)
         self.tools = ToolRegistry()
+        self.pending_questions = PendingQuestionManager(bus)
         # One file-read/write tracker per logical session. The tool registry is
         # shared by this loop, so tools resolve the active state via contextvars.
         self._file_state_store = FileStateStore()
@@ -485,6 +489,8 @@ class AgentLoop:
             timezone=self.context.timezone or "UTC",
             workspace_sandbox=self.workspace_scopes.sandbox_status,
             runtime_events=self.runtime_events,
+            pending_questions=self.pending_questions,
+            human_identities=self._human_identities(),
         )
         loader = ToolLoader()
         registered = loader.load(ctx, self.tools)
@@ -534,6 +540,234 @@ class AgentLoop:
     def _runtime_chat_id(msg: InboundMessage) -> str:
         """Return the chat id shown in runtime metadata for the model."""
         return str(msg.metadata.get("context_chat_id") or msg.chat_id)
+
+    @staticmethod
+    def _extra_config_value(config: Any, snake_key: str, camel_key: str, default: Any = None) -> Any:
+        if config is None:
+            return default
+        if isinstance(config, dict):
+            return config.get(snake_key, config.get(camel_key, default))
+        value = getattr(config, snake_key, None)
+        if value is not None:
+            return value
+        value = getattr(config, camel_key, None)
+        if value is not None:
+            return value
+        extra = getattr(config, "model_extra", None)
+        if isinstance(extra, dict):
+            nested = extra.get(snake_key, extra.get(camel_key))
+            if nested is not None:
+                return nested
+        return default
+
+    def _channel_extra_config(self, channel: str) -> Any:
+        return self._extra_config_value(self.channels_config, channel, channel, None)
+
+    def _websocket_inbound_event_stream_enabled(self) -> bool:
+        cfg = self._channel_extra_config("websocket")
+        return bool(self._extra_config_value(
+            cfg,
+            "inbound_event_stream_enabled",
+            "inboundEventStreamEnabled",
+            False,
+        ))
+
+    def _websocket_inbound_event_stream_chat_id(self) -> str:
+        cfg = self._channel_extra_config("websocket")
+        value = self._extra_config_value(
+            cfg,
+            "inbound_event_stream_chat_id",
+            "inboundEventStreamChatId",
+            "codex-events",
+        )
+        return str(value or "codex-events").strip() or "codex-events"
+
+    def _websocket_inbound_event_stream_channels(self) -> set[str]:
+        cfg = self._channel_extra_config("websocket")
+        value = self._extra_config_value(
+            cfg,
+            "inbound_event_stream_channels",
+            "inboundEventStreamChannels",
+            ["whatsapp"],
+        )
+        if not isinstance(value, list):
+            value = ["whatsapp"]
+        return {str(item).strip() for item in value if str(item).strip()}
+
+    @staticmethod
+    def _json_safe(value: Any) -> Any:
+        return json.loads(json.dumps(value, ensure_ascii=False, default=str))
+
+    async def _publish_websocket_inbound_event(self, msg: InboundMessage) -> None:
+        if not self._websocket_inbound_event_stream_enabled():
+            return
+        if msg.channel not in self._websocket_inbound_event_stream_channels():
+            return
+        payload = {
+            "source": {
+                "channel": msg.channel,
+                "sender_id": msg.sender_id,
+                "chat_id": msg.chat_id,
+                "timestamp": msg.timestamp.isoformat(),
+                "media": list(msg.media or []),
+                "metadata": self._json_safe(msg.metadata or {}),
+            }
+        }
+        await self.bus.publish_outbound(
+            OutboundMessage(
+                channel="websocket",
+                chat_id=self._websocket_inbound_event_stream_chat_id(),
+                content=msg.content,
+                media=list(msg.media or []),
+                metadata={
+                    "_websocket_event_stream": True,
+                    "_websocket_event_type": "inbound_message",
+                    "_websocket_event_payload": payload,
+                },
+            )
+        )
+
+    def _human_identities(self) -> dict[str, list[str]]:
+        raw = os.environ.get("NANOBOT_HUMAN_IDENTITIES", "").strip()
+        if not raw:
+            cfg = self._channel_extra_config("whatsapp")
+            raw = self._extra_config_value(cfg, "human_identities", "humanIdentities", "")
+        if not raw:
+            return {}
+        if isinstance(raw, str):
+            try:
+                parsed: Any = json.loads(raw)
+            except json.JSONDecodeError:
+                return {}
+        else:
+            parsed = raw
+        if not isinstance(parsed, dict):
+            return {}
+        result: dict[str, list[str]] = {}
+        for name, identities in parsed.items():
+            if isinstance(identities, str):
+                values = [identities]
+            elif isinstance(identities, list):
+                values = [str(item) for item in identities]
+            else:
+                continue
+            clean = [value.strip() for value in values if value.strip()]
+            if clean:
+                result[str(name).strip()] = clean
+        return result
+
+    def _whatsapp_ack_enabled(self, msg: InboundMessage) -> bool:
+        if msg.channel != "whatsapp":
+            return False
+        cfg = self._channel_extra_config("whatsapp")
+        return bool(self._extra_config_value(cfg, "ack_on_start", "ackOnStart", False))
+
+    def _whatsapp_ack_text(self, msg: InboundMessage, kind: str) -> str:
+        cfg = self._channel_extra_config("whatsapp")
+        if kind == "queued":
+            text = self._extra_config_value(
+                cfg,
+                "ack_queued_message",
+                "ackQueuedMessage",
+                "Queued behind the current task.",
+            )
+        else:
+            text = self._extra_config_value(
+                cfg,
+                "ack_message",
+                "ackMessage",
+                "Got it — working on it.",
+            )
+        return str(text or "").strip()
+
+    async def _publish_whatsapp_ack(self, msg: InboundMessage, kind: str) -> bool:
+        if not self._whatsapp_ack_enabled(msg):
+            return False
+        text = self._whatsapp_ack_text(msg, kind)
+        if not text:
+            return False
+        meta = dict(msg.metadata or {})
+        meta["_gateway_ack"] = kind
+        meta["_start_ack"] = kind == "start"
+        meta["_queued_ack"] = kind == "queued"
+        await self.bus.publish_outbound(
+            OutboundMessage(
+                channel=msg.channel,
+                chat_id=msg.chat_id,
+                content=text,
+                metadata=meta,
+            )
+        )
+        return True
+
+    @staticmethod
+    def _is_mid_turn_injection(msg: InboundMessage) -> bool:
+        metadata = msg.metadata or {}
+        content = msg.content.strip().lower()
+        if metadata.get("_inject_current_turn") is True:
+            return True
+        if metadata.get("injected_event"):
+            return True
+        if turn_continuation.internal_continuation_inbound(metadata):
+            return True
+        if msg.channel == "system":
+            return True
+        return content.startswith((
+            "update current task:",
+            "update current turn:",
+            "follow up:",
+        ))
+
+    def _whatsapp_agent_tags(self) -> list[str]:
+        cfg = self._channel_extra_config("whatsapp")
+        tags = self._extra_config_value(cfg, "agent_tags", "agentTags", ["#agent"])
+        if not isinstance(tags, list):
+            tags = ["#agent"]
+        normalized = [str(tag).strip() for tag in tags if str(tag).strip()]
+        return normalized or ["#agent"]
+
+    def _whatsapp_agent_tag_required(self, msg: InboundMessage) -> bool:
+        if msg.channel != "whatsapp" or not bool((msg.metadata or {}).get("is_group")):
+            return False
+        cfg = self._channel_extra_config("whatsapp")
+        return bool(self._extra_config_value(cfg, "agent_tag_required", "agentTagRequired", False))
+
+    def _whatsapp_has_agent_tag(self, msg: InboundMessage) -> bool:
+        metadata = msg.metadata or {}
+        if bool(metadata.get("whatsapp_was_mentioned")):
+            return True
+        content = msg.content or ""
+        lowered = content.lower()
+        return any(tag.lower() in lowered for tag in self._whatsapp_agent_tags())
+
+    def _strip_whatsapp_agent_tags(self, content: str) -> str:
+        text = content
+        for tag in self._whatsapp_agent_tags():
+            text = re.sub(re.escape(tag), "", text, flags=re.IGNORECASE)
+        text = re.sub(r"^[\s:,\-–—]+", "", text)
+        return text.strip() or content.strip()
+
+    def _prepare_whatsapp_group_task(self, msg: InboundMessage) -> InboundMessage | None:
+        if not self._whatsapp_agent_tag_required(msg):
+            return msg
+        if not self._whatsapp_has_agent_tag(msg):
+            logger.info(
+                "Ignoring untagged WhatsApp group message chat={} content={}",
+                msg.chat_id,
+                truncate_text_fn(msg.content, 120),
+            )
+            return None
+        stripped = self._strip_whatsapp_agent_tags(msg.content)
+        if stripped != msg.content:
+            return dataclasses.replace(
+                msg,
+                content=stripped,
+                metadata={**(msg.metadata or {}), "whatsapp_agent_tagged": True},
+            )
+        return dataclasses.replace(
+            msg,
+            metadata={**(msg.metadata or {}), "whatsapp_agent_tagged": True},
+        )
 
     async def _build_bus_progress_callback(
         self, msg: InboundMessage
@@ -866,6 +1100,14 @@ class AgentLoop:
 
             raw = msg.content.strip()
             effective_key = self._effective_session_key(msg)
+            await self._publish_websocket_inbound_event(msg)
+            if await self.pending_questions.try_capture(msg):
+                continue
+            msg = self._prepare_whatsapp_group_task(msg)
+            if msg is None:
+                continue
+            raw = msg.content.strip()
+            effective_key = self._effective_session_key(msg)
             if await agent_context.handle_runtime_control(self, msg, self.tools):
                 continue
             if self.commands.is_priority(raw):
@@ -874,10 +1116,14 @@ class AgentLoop:
                     self.commands.dispatch_priority,
                 )
                 continue
-            # If this session already has an active pending queue (i.e. a task
-            # is processing this session), route the message there for mid-turn
-            # injection instead of creating a competing task.
-            if effective_key in self._pending_queues:
+            session_busy = (
+                effective_key in self._pending_queues
+                or any(not t.done() for t in self._active_tasks.get(effective_key, []))
+            )
+            # Only internal/runtime events and explicitly marked follow-ups are
+            # injected into the active turn. Normal user messages become their
+            # own dispatch tasks and wait behind the per-session lock.
+            if effective_key in self._pending_queues and self._is_mid_turn_injection(msg):
                 # Non-priority commands must not be queued for injection;
                 # dispatch them directly (same pattern as priority commands).
                 if self.commands.is_dispatchable_command(raw):
@@ -901,10 +1147,17 @@ class AgentLoop:
                     )
                 else:
                     logger.info(
-                        "Routed follow-up message to pending queue for session {}",
+                        "Routed internal follow-up message to pending queue for session {}",
                         effective_key,
                     )
                     continue
+            elif session_busy:
+                acked = await self._publish_whatsapp_ack(msg, "queued")
+                if acked:
+                    msg = dataclasses.replace(
+                        msg,
+                        metadata={**(msg.metadata or {}), "_queued_ack_sent": True},
+                    )
             # Compute the effective session key before dispatching
             # This ensures /stop command can find tasks correctly when unified session is enabled
             task = asyncio.create_task(self._dispatch(msg))
@@ -927,6 +1180,8 @@ class AgentLoop:
         pending: asyncio.Queue | None = None
         try:
             async with lock, gate:
+                if not msg.metadata.get("_queued_ack_sent"):
+                    await self._publish_whatsapp_ack(msg, "start")
                 # Only the task that owns the session lock may publish the
                 # active mid-turn injection queue for this session.
                 pending = asyncio.Queue(maxsize=20)
